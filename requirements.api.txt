@@ -1,0 +1,29 @@
+# ============================================================
+#  AttentionX — Backend API Requirements (Docker / Render)
+# ============================================================
+
+# --- API & Server ---
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12        # Required for FastAPI file uploads
+aiofiles>=24.1.0                # Async file I/O for chunked upload writes
+
+# --- Data Validation ---
+pydantic[email]>=2.10.0
+pydantic-settings>=2.7.0        # Settings management via .env
+
+# --- AI / LLM ---
+google-genai>=0.3.0             # Gemini 2.5 / 3 Flash (Audio transcription + Narrative analysis)
+
+# --- Video Processing ---
+moviepy>=2.1.1                  # 2026-stable video editing
+imageio[ffmpeg]>=2.36.0         # ffmpeg backend for moviepy
+pillow>=10.1.0                  # Text/caption pill rendering (no ImageMagick)
+
+# --- Computer Vision ---
+opencv-python-headless>=4.10.0,<5.0.0  # Lightweight Haar Cascade face-tracking (no GUI/TF deps)
+
+# --- Utilities ---
+python-dotenv>=1.0.1
+tqdm>=4.67.0                    # Progress bars
+numpy>=1.26.0

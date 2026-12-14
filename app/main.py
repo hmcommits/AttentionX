@@ -59,15 +59,32 @@ app = FastAPI(
 )
 
 # ---------------------------------------------------------------------------
-# CORS — allow Streamlit dev server (localhost:8501)
+# CORS — allow Streamlit dev server + deployed frontend origins
 # ---------------------------------------------------------------------------
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
+def _get_cors_origins() -> tuple[list[str], bool]:
+    raw = os.getenv("ALLOWED_ORIGINS", "")
+    frontend_url = os.getenv("FRONTEND_URL", "").strip()
+
+    if raw.strip() == "*":
+        return ["*"], False
+
+    origins = [
         "http://localhost:8501",
         "http://127.0.0.1:8501",
-    ],
-    allow_credentials=True,
+    ]
+    for item in [*raw.split(","), frontend_url]:
+        origin = item.strip().rstrip("/")
+        if origin and origin not in origins:
+            origins.append(origin)
+    return origins, True
+
+
+_cors_origins, _cors_credentials = _get_cors_origins()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )

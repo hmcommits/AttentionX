@@ -1,0 +1,10 @@
+.git
+.gitignore
+.env
+venv/
+output/
+__pycache__/
+*.pyc
+frontend/
+.streamlit/
+README.md

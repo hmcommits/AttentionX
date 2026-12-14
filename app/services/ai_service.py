@@ -1,19 +1,47 @@
 """
-AttentionX — AI Service (Phase 3: Fully Implemented)
-=====================================================
+AttentionX — AI Service (Low-RAM Cloud Pipeline)
+================================================
 Handles all interactions with:
-  - Faster-Whisper  → Speech-to-text transcription (WhisperModel singleton via lru_cache)
+  - Google Gemini Audio API → Speech-to-text transcription (zero local model RAM)
   - Google Gemini 2.5 Flash → Narrative arc extraction with viral scoring
 """
 
 import json
 import logging
 import os
-from dataclasses import dataclass, field
-from functools import lru_cache
-from typing import Optional
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
+
+_INLINE_AUDIO_LIMIT_BYTES = 10 * 1024 * 1024   # 10 MB inline threshold
+_CHUNK_DURATION_SEC = 180                       # 3-min chunks prevent drift/truncation
+_MAX_SINGLE_PASS_SEC = 210.0
+
+_MIME_BY_SUFFIX = {
+    ".mp3": "audio/mp3",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+}
+
+
+class _TranscriptSegmentSchema(BaseModel):
+    """Strict schema enforced on Gemini structured audio transcription output."""
+    start: float
+    end: float
+    text: str
 
 
 # ---------------------------------------------------------------------------
@@ -22,7 +50,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class TranscriptSegment:
-    """A single segment from Whisper output."""
+    """A single timestamped segment from audio transcription."""
     start: float        # seconds
     end: float          # seconds
     text: str
@@ -53,108 +81,336 @@ class GoldenNugget:
 
 
 # ---------------------------------------------------------------------------
-# Whisper Model Singleton
+# Shared Gemini Helpers (FFmpeg Probe + Transient Retry)
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=1)
-def _get_whisper_model(model_size: str, device: str, compute_type: str):
-    """
-    Load and cache the WhisperModel as a singleton.
+def _get_ffmpeg_exe() -> str:
+    """Return system ffmpeg or imageio-ffmpeg bundled binary."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
 
-    Using @lru_cache(maxsize=1) ensures the heavy model (200MB–3GB) is loaded
-    exactly ONCE per process lifetime — regardless of how many times
-    /analyze is called.
 
-    Args:
-        model_size:    'base', 'small', 'medium', 'large-v3-turbo', etc.
-        device:        'cpu' or 'cuda'
-        compute_type:  'int8' (CPU-optimal), 'float16' (GPU-optimal)
+def _probe_duration_seconds(media_path: Path) -> Optional[float]:
+    """Read media duration via ffmpeg stderr without loading video frames into RAM."""
+    try:
+        proc = subprocess.run(
+            [_get_ffmpeg_exe(), "-i", str(media_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr)
+        if not match:
+            return None
+        h, m, s = int(match.group(1)), int(match.group(2)), float(match.group(3))
+        duration = h * 3600 + m * 60 + s
+        return duration if duration > 0 else None
+    except Exception as exc:
+        logger.debug(f"Could not probe duration for {media_path}: {exc}")
+        return None
 
-    Returns:
-        Loaded faster_whisper.WhisperModel instance.
-    """
-    from faster_whisper import WhisperModel
-    logger.info(
-        f"Loading WhisperModel '{model_size}' on {device} "
-        f"[compute_type={compute_type}] — this may take 30–60 seconds..."
+
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    """True for temporary capacity/rate-limit errors worth retrying or failing over."""
+    msg = str(exc).upper()
+    return any(
+        token in msg
+        for token in ("503", "429", "500", "502", "504", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "OVERLOADED")
     )
-    model = WhisperModel(model_size, device=device, compute_type=compute_type)
-    logger.info(f"WhisperModel '{model_size}' loaded and cached ✓")
-    return model
+
+
+def _generate_with_retry(
+    client: Any,
+    model_candidates: list[str],
+    contents: Any,
+    config: Any,
+):
+    """
+    Call client.models.generate_content with short backoff and model fallback
+    on transient 503/429 spikes.
+    """
+    seen: list[str] = []
+    for m in model_candidates:
+        if m and m not in seen:
+            seen.append(m)
+
+    last_exc: Optional[Exception] = None
+    for model_id in seen:
+        for attempt in range(2):
+            try:
+                return client.models.generate_content(
+                    model=model_id,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if not _is_transient_gemini_error(exc):
+                    raise
+                wait_s = 1.5 * (attempt + 1)
+                logger.warning(
+                    f"Gemini transient error on {model_id} (attempt {attempt + 1}/2): "
+                    f"{exc} — retrying in {wait_s:.1f}s"
+                )
+                time.sleep(wait_s)
+
+    raise RuntimeError(f"Gemini API unavailable after retries: {last_exc}") from last_exc
 
 
 # ---------------------------------------------------------------------------
-# Transcription Service
+# Transcription Service (Gemini Audio API)
 # ---------------------------------------------------------------------------
+
+_TRANSCRIPTION_PROMPT_TEMPLATE = (
+    "Transcribe the speech in this audio verbatim into short, time-synced caption segments "
+    "(roughly 2-5 seconds or 5-12 words per segment, suitable for vertical short-form captions).\n"
+    "{duration_hint}"
+    "Each item in the JSON array MUST contain start (seconds), end (seconds, > start), and text.\n"
+    "If there is no intelligible speech, return []."
+)
+
+
+def _normalize_segments(
+    raw_items: list[dict],
+    duration_sec: Optional[float],
+    offset_sec: float,
+) -> list[TranscriptSegment]:
+    """Validate, clamp, and normalize Gemini timestamp drift against known chunk duration."""
+    cleaned: list[tuple[float, float, str]] = []
+    max_end = 0.0
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text", "")).strip()
+        if not text:
+            continue
+        try:
+            start = max(0.0, float(item["start"]))
+            end = float(item["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end <= start:
+            continue
+        max_end = max(max_end, end)
+        cleaned.append((start, end, text))
+
+    if not cleaned:
+        return []
+
+    # Correct linear timestamp drift when Gemini estimates beyond actual media duration
+    scale = 1.0
+    if duration_sec and duration_sec > 0 and max_end > duration_sec * 1.02:
+        scale = duration_sec / max_end
+        logger.debug(f"Normalizing Gemini timestamp drift by factor {scale:.4f}")
+
+    segments: list[TranscriptSegment] = []
+    for start, end, text in cleaned:
+        s = start * scale
+        e = end * scale
+        if duration_sec and duration_sec > 0:
+            s = min(s, duration_sec)
+            e = min(e, duration_sec)
+        if e - s < 0.05:
+            continue
+        segments.append(
+            TranscriptSegment(
+                start=round(offset_sec + s, 2),
+                end=round(offset_sec + e, 2),
+                text=text,
+                confidence=1.0,
+            )
+        )
+
+    return segments
+
 
 class TranscriptionService:
     """
-    Wraps faster-whisper for speech-to-text transcription.
-    The WhisperModel is cached as a singleton to avoid repeated RAM loads.
+    Transcribes audio via the Gemini Audio API (zero local model RAM).
+    Splits long audio into 3-minute MP3 chunks to prevent token truncation
+    and timestamp drift while keeping memory usage negligible.
     """
 
     def __init__(
         self,
-        model_size: str = "base",
-        device: str = "cpu",
+        api_key: Optional[str] = None,
+        model_id: Optional[str] = None,
+        **_legacy_kwargs,
     ):
-        self.model_size = model_size
-        self.device = device
-        # int8 quantisation: 2× faster on CPU, negligible accuracy loss
-        self.compute_type = "int8" if device == "cpu" else "float16"
+        self._explicit_api_key = api_key
+        self._explicit_model_id = model_id
+
+    def _resolve_config(self) -> tuple[str, list[str]]:
+        api_key = self._explicit_api_key or os.getenv("GEMINI_API_KEY", "")
+        if not api_key:
+            raise ValueError(
+                "GEMINI_API_KEY is not set. "
+                "Add it to your .env file or environment variables."
+            )
+        primary = (
+            self._explicit_model_id
+            or os.getenv("GEMINI_TRANSCRIPTION_MODEL_ID")
+            or os.getenv("GEMINI_MODEL_ID", "gemini-2.5-flash")
+        )
+        candidates = [primary, "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+        return api_key, candidates
+
+    def _transcribe_single_file(
+        self,
+        client: Any,
+        models: list[str],
+        media_path: Path,
+        duration_sec: Optional[float],
+        offset_sec: float,
+    ) -> list[TranscriptSegment]:
+        from google.genai import types
+
+        suffix = media_path.suffix.lower()
+        mime_type = _MIME_BY_SUFFIX.get(suffix, "audio/mp3")
+        file_size = media_path.stat().st_size
+
+        duration_hint = (
+            f"The total audio duration is {duration_sec:.2f} seconds. "
+            f"Every start and end timestamp MUST fall within [0.0, {duration_sec:.2f}].\n"
+            if duration_sec and duration_sec > 0
+            else ""
+        )
+        prompt = _TRANSCRIPTION_PROMPT_TEMPLATE.format(duration_hint=duration_hint)
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=list[_TranscriptSegmentSchema],
+            temperature=0.1,
+            max_output_tokens=8192,
+        )
+
+        uploaded_ref = None
+        try:
+            if file_size <= _INLINE_AUDIO_LIMIT_BYTES:
+                part = types.Part.from_bytes(
+                    data=media_path.read_bytes(),
+                    mime_type=mime_type,
+                )
+                contents: Any = [part, prompt]
+            else:
+                logger.info(f"Uploading {media_path.name} ({file_size / 1_000_000:.1f} MB) via Gemini Files API...")
+                uploaded_ref = client.files.upload(
+                    file=str(media_path),
+                    config=types.UploadFileConfig(mime_type=mime_type),
+                )
+                # Poll briefly if large video/audio is still processing
+                deadline = time.time() + 120
+                while getattr(getattr(uploaded_ref, "state", None), "name", None) == "PROCESSING":
+                    if time.time() > deadline:
+                        raise RuntimeError("Timed out waiting for Gemini File processing.")
+                    time.sleep(2.0)
+                    uploaded_ref = client.files.get(name=uploaded_ref.name)
+                if getattr(getattr(uploaded_ref, "state", None), "name", None) == "FAILED":
+                    raise RuntimeError("Gemini File processing failed.")
+                contents = [uploaded_ref, prompt]
+
+            response = _generate_with_retry(client, models, contents, config)
+            raw_text = response.text or "[]"
+        finally:
+            if uploaded_ref is not None:
+                try:
+                    client.files.delete(name=uploaded_ref.name)
+                except Exception as del_exc:
+                    logger.debug(f"Non-critical remote file cleanup failure: {del_exc}")
+
+        try:
+            raw_items = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Gemini transcription returned invalid JSON: {exc}") from exc
+
+        if not isinstance(raw_items, list):
+            raise RuntimeError(f"Expected JSON array from transcription, got {type(raw_items).__name__}")
+
+        return _normalize_segments(raw_items, duration_sec=duration_sec, offset_sec=offset_sec)
 
     def transcribe(self, audio_path: str) -> list[TranscriptSegment]:
         """
-        Transcribe an audio file and return a list of timestamped segments.
+        Transcribe an audio (or fallback video) file via Gemini Audio API.
 
         This is a SYNCHRONOUS blocking call — invoke via asyncio.to_thread()
         from async FastAPI endpoints.
-
-        Args:
-            audio_path: Path to .wav, .mp3, or .mp4 file.
-                        Use extract_audio() first for best results (16kHz mono WAV).
-
-        Returns:
-            List[TranscriptSegment] with precise start/end/text per segment.
         """
-        model = _get_whisper_model(self.model_size, self.device, self.compute_type)
-        logger.info(f"Transcribing: {audio_path}")
+        from google import genai
 
-        try:
-            result_tuple = model.transcribe(
-                audio_path,
-                beam_size=5,
-                word_timestamps=False,
-                vad_filter=True,          # Voice Activity Detection — skips silence
-                vad_parameters={"min_silence_duration_ms": 500},
-            )
-            # faster-whisper returns (segments_generator, TranscriptionInfo)
-            if isinstance(result_tuple, tuple) and len(result_tuple) == 2:
-                segments_gen, info = result_tuple
-            else:
-                raise RuntimeError("Unexpected return value from WhisperModel.transcribe()")
-        except Exception as exc:
-            raise RuntimeError(f"Whisper model error: {exc}") from exc
+        media_path = Path(audio_path)
+        if not media_path.exists():
+            raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
-        # Materialise the lazy generator into a list
-        result: list[TranscriptSegment] = []
-        try:
-            for seg in segments_gen:
-                result.append(TranscriptSegment(
-                    start=round(seg.start, 2),
-                    end=round(seg.end, 2),
-                    text=seg.text.strip(),
-                    confidence=round(getattr(seg, "avg_logprob", 0.0), 3),
-                ))
-        except Exception as exc:
-            logger.warning(f"Segment materialisation error: {exc} — returning partial result")
+        api_key, models = self._resolve_config()
+        client = genai.Client(api_key=api_key)
+        total_duration = _probe_duration_seconds(media_path)
 
         logger.info(
-            f"Transcription complete: {len(result)} segments, "
-            f"detected language={getattr(info, 'language', '?')} "
-            f"({getattr(info, 'language_probability', 0):.0%})"
+            f"Transcribing via Gemini Audio API ({models[0]}): {media_path.name} "
+            f"(duration={total_duration or '?'}s)"
         )
-        return result
+
+        # Single pass for short/medium clips or direct video fallbacks
+        is_audio = media_path.suffix.lower() in {".mp3", ".wav", ".m4a", ".aac", ".ogg"}
+        if not is_audio or not total_duration or total_duration <= _MAX_SINGLE_PASS_SEC:
+            segments = self._transcribe_single_file(
+                client=client,
+                models=models,
+                media_path=media_path,
+                duration_sec=total_duration,
+                offset_sec=0.0,
+            )
+            logger.info(f"Gemini transcription complete: {len(segments)} segments ✓")
+            return segments
+
+        # Long audio: slice into 3-min mono MP3 chunks to prevent token limits & timestamp drift
+        ffmpeg_exe = _get_ffmpeg_exe()
+        all_segments: list[TranscriptSegment] = []
+        with tempfile.TemporaryDirectory(prefix="attx_chunks_") as tmp_dir:
+            pattern = str(Path(tmp_dir) / "chunk_%03d.mp3")
+            subprocess.run(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-i", str(media_path),
+                    "-vn",
+                    "-ac", "1",
+                    "-ar", "16000",
+                    "-b:a", "32k",
+                    "-f", "segment",
+                    "-segment_time", str(_CHUNK_DURATION_SEC),
+                    pattern,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            chunk_files = sorted(Path(tmp_dir).glob("chunk_*.mp3"))
+            if not chunk_files:
+                raise RuntimeError("FFmpeg produced no audio chunks for transcription.")
+
+            cumulative_offset = 0.0
+            for idx, chunk_path in enumerate(chunk_files):
+                chunk_dur = _probe_duration_seconds(chunk_path) or float(_CHUNK_DURATION_SEC)
+                logger.info(
+                    f"Transcribing chunk {idx + 1}/{len(chunk_files)} "
+                    f"(offset={cumulative_offset:.1f}s, dur={chunk_dur:.1f}s)..."
+                )
+                chunk_segs = self._transcribe_single_file(
+                    client=client,
+                    models=models,
+                    media_path=chunk_path,
+                    duration_sec=chunk_dur,
+                    offset_sec=cumulative_offset,
+                )
+                all_segments.extend(chunk_segs)
+                cumulative_offset += chunk_dur
+
+        logger.info(f"Gemini chunked transcription complete: {len(all_segments)} segments ✓")
+        return all_segments
 
 
 
@@ -298,14 +554,16 @@ class NarrativeAnalysisService:
         )
 
         try:
-            response = client.models.generate_content(
-                model=self.model_id,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",  # Forces raw JSON output
-                    temperature=0.4,    # Low = consistent, structured JSON
-                    max_output_tokens=8192,  # Increased from 2048 to prevent JSON truncation
-                )
+            config = types.GenerateContentConfig(
+                response_mime_type="application/json",  # Forces raw JSON output
+                temperature=0.4,    # Low = consistent, structured JSON
+                max_output_tokens=8192,  # Increased from 2048 to prevent JSON truncation
+            )
+            response = _generate_with_retry(
+                client,
+                [self.model_id, "gemini-2.5-flash-lite", "gemini-3-flash-preview"],
+                prompt,
+                config,
             )
             raw_json = response.text
         except Exception as exc:
@@ -387,10 +645,5 @@ _transcription_service: Optional[TranscriptionService] = None
 def get_transcription_service() -> TranscriptionService:
     global _transcription_service
     if _transcription_service is None:
-        model_size = os.getenv("WHISPER_MODEL_SIZE", "base")
-        device = os.getenv("WHISPER_DEVICE", "cpu")
-        _transcription_service = TranscriptionService(
-            model_size=model_size,
-            device=device,
-        )
+        _transcription_service = TranscriptionService()
     return _transcription_service

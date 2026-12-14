@@ -1,17 +1,20 @@
 """
-AttentionX — Video Service (Phase 4: Vision Engine)
+AttentionX — Video Service (Low-RAM Cloud Pipeline)
 ====================================================
 Handles all video processing:
-  - extract_audio()       → 16kHz mono WAV for Whisper
+  - extract_audio()       → 16kHz mono MP3 via ffmpeg (zero MoviePy RAM load)
   - get_video_metadata()  → duration/resolution/fps via MoviePy
-  - render_clip()         → 9:16 crop + caption overlays + ultrafast encode
-  - get_face_center()     → MediaPipe face detection (graceful degradation)
-  - get_font_path()       → Windows font discovery with bitmap fallback
+  - render_clip()         → 9:16 crop + tight caption pills + capped-res encode
+  - get_face_center()     → OpenCV Haar Cascade face detection (graceful fallback)
+  - get_font_path()       → Cross-platform Windows/Linux font discovery
 """
 
+import gc
 import logging
 import os
-from dataclasses import dataclass, field
+import shutil
+import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -21,27 +24,45 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# MediaPipe availability (checked ONCE at module load)
+# OpenCV Haar Cascade Face Detector (lazy singleton, ~5 MB RAM)
 # ---------------------------------------------------------------------------
 
-_MEDIAPIPE_AVAILABLE: Optional[bool] = None
+_FACE_CASCADE = None
+_FACE_CASCADE_CHECKED = False
 
 
-def _check_mediapipe() -> bool:
-    """Lazy-check MediaPipe once per process. Caches result in module global."""
-    global _MEDIAPIPE_AVAILABLE
-    if _MEDIAPIPE_AVAILABLE is None:
+def _get_face_cascade():
+    """Lazy-load OpenCV Haar frontal face cascade once per process."""
+    global _FACE_CASCADE, _FACE_CASCADE_CHECKED
+    if not _FACE_CASCADE_CHECKED:
+        _FACE_CASCADE_CHECKED = True
         try:
-            import mediapipe as mp  # noqa: F401
-            _MEDIAPIPE_AVAILABLE = True
-            logger.info("MediaPipe available ✓")
+            import cv2
+
+            if not hasattr(cv2, "CascadeClassifier"):
+                logger.warning(
+                    "cv2.CascadeClassifier unavailable in installed OpenCV build — using centre crop."
+                )
+                return None
+
+            xml_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+            if not os.path.exists(xml_path):
+                logger.warning(f"Haar cascade XML missing ({xml_path}) — using centre crop.")
+                return None
+
+            cascade = cv2.CascadeClassifier(xml_path)
+            if cascade.empty():
+                logger.warning("Failed to load Haar cascade classifier — using centre crop.")
+                return None
+
+            _FACE_CASCADE = cascade
+            logger.info("OpenCV Haar Cascade face detector loaded ✓")
         except Exception as exc:
-            _MEDIAPIPE_AVAILABLE = False
             logger.warning(
-                f"MediaPipe unavailable — face-tracking disabled, using centre crop. "
+                f"OpenCV face detector unavailable — face-tracking disabled, using centre crop. "
                 f"Reason: {exc}"
             )
-    return _MEDIAPIPE_AVAILABLE
+    return _FACE_CASCADE
 
 
 # ---------------------------------------------------------------------------
@@ -102,22 +123,20 @@ def get_font_path(size: int = 36):
     """
     Discover the best available system font for caption rendering.
 
-    Priority:
-      1. Arial Bold (C:/Windows/Fonts/arialbd.ttf)  — clean, universally readable
-      2. Segoe UI Bold (segoeuib.ttf)                — modern Windows default
-      3. Calibri Bold (calibrib.ttf)                 — Office fallback
-      4. PIL bitmap default                           — always works, any platform
-
-    Returns:
-        PIL.ImageFont.FreeTypeFont or PIL.ImageFont.ImageFont
+    Checks Windows system fonts first, then common Linux (Debian/Ubuntu) fonts,
+    with PIL bitmap font as universal fallback.
     """
     from PIL import ImageFont
 
     candidates = [
-        "C:/Windows/Fonts/arialbd.ttf",    # Arial Bold
-        "C:/Windows/Fonts/segoeuib.ttf",   # Segoe UI Bold
-        "C:/Windows/Fonts/calibrib.ttf",   # Calibri Bold
-        "C:/Windows/Fonts/arial.ttf",      # Arial Regular fallback
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/calibrib.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
 
     for path in candidates:
@@ -172,187 +191,166 @@ def _wrap_text(draw, text: str, font, max_width: int) -> list[str]:
 # Caption Overlay Factories (PIL → numpy RGBA, NO ImageMagick)
 # ---------------------------------------------------------------------------
 
-def _draw_headline_overlay(w: int, h: int, text: str) -> np.ndarray:
+def _draw_headline_overlay(w: int, h: int, text: str) -> tuple[np.ndarray, tuple[int, int]]:
     """
-    Glassmorphic headline bar at the top of the frame.
+    Tight glassmorphic headline pill for the top of the frame.
 
-    Design:
-      - Semi-transparent black pill (alpha=160) — "glassmorphic" look
-      - 24px margin from all three edges (left, right, top)
-      - Rounded corners (radius=14)
-      - White bold text, truncated to 45 chars
+    Allocates only (bar_w, bar_h) RGBA pixels instead of a full (w, h) canvas
+    to minimize RAM usage during MoviePy compositing.
+    Returns (rgba_array, (x_pos, y_pos)).
     """
     from PIL import Image, ImageDraw
 
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
     margin = 24
-    font_size = max(22, min(34, h // 20))
+    font_size = max(18, min(32, h // 22))
     font = get_font_path(size=font_size)
 
     display = text[:45] + "…" if len(text) > 45 else text
 
-    # Measure text
+    # Measure text using a tiny scratch draw context
+    scratch = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     try:
-        bbox = draw.textbbox((0, 0), display, font=font)
+        bbox = scratch.textbbox((0, 0), display, font=font)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     except AttributeError:
-        tw, th = draw.textsize(display, font=font)
+        tw, th = scratch.textsize(display, font=font)
 
     pad_x, pad_y = 18, 10
-    bar_w = min(tw + pad_x * 2, w - margin * 2)
-    bar_h = th + pad_y * 2
+    bar_w = max(40, min(tw + pad_x * 2, w - margin * 2))
+    bar_h = max(24, th + pad_y * 2)
 
-    # Centred horizontally with margin from top
-    bar_x0 = (w - bar_w) // 2
-    bar_y0 = margin
-    bar_x1 = bar_x0 + bar_w
-    bar_y1 = bar_y0 + bar_h
+    img = Image.new("RGBA", (bar_w, bar_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
 
-    # Semi-transparent rounded rectangle
     draw.rounded_rectangle(
-        [bar_x0, bar_y0, bar_x1, bar_y1],
+        [0, 0, bar_w - 1, bar_h - 1],
         radius=14,
         fill=(0, 0, 0, 160),
     )
 
-    # White text centred in bar
-    tx = bar_x0 + (bar_w - tw) // 2
-    ty = bar_y0 + pad_y
-    draw.text((tx, ty), display, fill=(255, 255, 255, 255), font=font)
+    tx = max(pad_x, (bar_w - tw) // 2)
+    draw.text((tx, pad_y), display, fill=(255, 255, 255, 255), font=font)
 
-    return np.array(img)   # (H, W, 4) uint8
+    bar_x0 = max(0, (w - bar_w) // 2)
+    return np.array(img), (bar_x0, margin)
 
 
-def _draw_caption_overlay(w: int, h: int, text: str) -> np.ndarray:
+def _draw_caption_overlay(w: int, h: int, text: str) -> tuple[np.ndarray, tuple[int, int]]:
     """
-    Karaoke-style caption pill at the bottom of the frame.
+    Tight karaoke-style caption pill for the bottom of the frame.
 
-    Design:
-      - Dark semi-transparent rounded rectangle (alpha=180)
-      - 20px margin from bottom (above phone chrome)
-      - White text, word-wrapped to 80% of frame width
+    Allocates only (pill_w, pill_h) RGBA pixels instead of a full (w, h) canvas
+    to cut per-caption overlay RAM by ~15-20x.
+    Returns (rgba_array, (x_pos, y_pos)).
     """
     from PIL import Image, ImageDraw
 
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    font_size = max(20, min(28, w // 22))
+    font_size = max(18, min(28, w // 20))
     font = get_font_path(size=font_size)
 
-    max_text_w = int(w * 0.82)
-    lines = _wrap_text(draw, text, font, max_text_w)
+    scratch = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    max_text_w = max(80, int(w * 0.82))
+    lines = _wrap_text(scratch, text, font, max_text_w)
     line_h = font_size + 6
     total_text_h = len(lines) * line_h
 
     pad_x, pad_y = 16, 10
-    pill_w = max_text_w + pad_x * 2
-    pill_h = total_text_h + pad_y * 2
+    pill_w = min(max(80, w - 16), max_text_w + pad_x * 2)
+    pill_h = max(24, total_text_h + pad_y * 2)
 
-    margin_bottom = 40
-    pill_x0 = (w - pill_w) // 2
-    pill_y0 = h - pill_h - margin_bottom
-    pill_x1 = pill_x0 + pill_w
-    pill_y1 = pill_y0 + pill_h
-
-    # Clamp to frame
-    pill_y0 = max(0, pill_y0)
+    img = Image.new("RGBA", (pill_w, pill_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
 
     draw.rounded_rectangle(
-        [pill_x0, pill_y0, pill_x1, pill_y1],
+        [0, 0, pill_w - 1, pill_h - 1],
         radius=10,
         fill=(0, 0, 0, 180),
     )
 
-    y = pill_y0 + pad_y
+    y = pad_y
     for line in lines:
         try:
             bbox = draw.textbbox((0, 0), line, font=font)
             lw = bbox[2] - bbox[0]
         except AttributeError:
             lw, _ = draw.textsize(line, font=font)
-        x = (w - lw) // 2
+        x = max(pad_x, (pill_w - lw) // 2)
         draw.text((x, y), line, fill=(255, 255, 255, 255), font=font)
         y += line_h
 
-    return np.array(img)   # (H, W, 4) uint8
+    margin_bottom = 40
+    pill_x0 = max(0, (w - pill_w) // 2)
+    pill_y0 = max(0, h - pill_h - margin_bottom)
+    return np.array(img), (pill_x0, pill_y0)
 
 
 # ---------------------------------------------------------------------------
-# Face Detection & Smart Crop
+# Face Detection & Smart Crop (OpenCV Haar Cascade)
 # ---------------------------------------------------------------------------
 
 def get_face_center(frame_rgb: np.ndarray, detector) -> Optional[int]:
     """
-    Run MediaPipe on a single RGB frame and return the face centre X pixel.
-
-    Returns:
-        int — face centre X, or None if no face detected.
+    Run OpenCV Haar face detection on a downscaled grayscale frame and return
+    the horizontal center X pixel of the largest face in original coordinates.
     """
+    import cv2
+
     h, w = frame_rgb.shape[:2]
-    results = detector.process(frame_rgb)
-    if not results.detections:
+    if w <= 0 or h <= 0:
         return None
-    det = results.detections[0]
-    bbox = det.location_data.relative_bounding_box
-    face_cx = int((bbox.xmin + bbox.width / 2) * w)
+
+    scale = min(1.0, 640.0 / float(w))
+    if scale < 1.0:
+        small = cv2.resize(
+            frame_rgb,
+            (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = frame_rgb
+
+    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+    faces = detector.detectMultiScale(
+        gray,
+        scaleFactor=1.1,
+        minNeighbors=4,
+        minSize=(24, 24),
+    )
+    if faces is None or len(faces) == 0:
+        return None
+
+    # Track the largest face in frame
+    x, _y, fw, _fh = max(faces, key=lambda rect: int(rect[2]) * int(rect[3]))
+    face_cx = int((x + fw / 2.0) / scale)
     return max(0, min(face_cx, w - 1))
 
 
 def sample_face_position(clip, n_samples: int = 5) -> tuple[int, bool]:
     """
-    Sample N evenly-spaced frames from a clip, detect faces, return median X.
-
-    Why N=5 samples?
-      - A single frame may be a blink or partial occlusion.
-      - 5 frames covers the temporal variance without per-frame overhead.
-      - On a CPU, 5 × MediaPipe detections take ~0.3s — negligible.
-
-    Returns:
-        (face_cx: int, face_tracked: bool)
-        face_cx      — median X of detected faces (or frame_w // 2 if none)
-        face_tracked — True if a face was found in ≥ 1 frame
+    Sample N evenly-spaced frames from a clip, detect faces via OpenCV Haar
+    Cascade, and return median X centre. Falls back cleanly to centre crop.
     """
-    if not _check_mediapipe():
+    detector = _get_face_cascade()
+    if detector is None:
         return clip.w // 2, False
 
-    import mediapipe as mp
-
-    detector = None
     centers: list[int] = []
-    try:
-        detector = mp.solutions.face_detection.FaceDetection(
-            model_selection=1,              # long-range model (>2m)
-            min_detection_confidence=0.4,   # generous threshold for variety of shots
-        )
-
-        times = np.linspace(0, max(0, clip.duration - 0.1), n_samples)
-        for t in times:
-            try:
-                frame_bgr = clip.get_frame(t)
-                # MoviePy frames are RGB; MediaPipe wants RGB
-                frame_rgb = frame_bgr  # MoviePy is already RGB
-                cx = get_face_center(frame_rgb, detector)
-                if cx is not None:
-                    centers.append(cx)
-            except Exception as frame_exc:
-                logger.debug(f"Frame {t:.1f}s detection error: {frame_exc}")
-                continue
-
-    finally:
-        if detector is not None:
-            try:
-                detector.close()
-            except Exception:
-                pass
+    times = np.linspace(0, max(0, clip.duration - 0.1), n_samples)
+    for t in times:
+        try:
+            frame_rgb = clip.get_frame(t)
+            cx = get_face_center(frame_rgb, detector)
+            if cx is not None:
+                centers.append(cx)
+        except Exception as frame_exc:
+            logger.debug(f"Frame {t:.1f}s detection error: {frame_exc}")
+            continue
 
     if centers:
         return int(np.median(centers)), True
-    else:
-        logger.info("No face detected in sampled frames — using centre crop")
-        return clip.w // 2, False
+
+    logger.info("No face detected in sampled frames — using centre crop")
+    return clip.w // 2, False
 
 
 def compute_crop_box(frame_w: int, frame_h: int, face_cx: int) -> tuple[int, int, int, int]:
@@ -388,57 +386,57 @@ def compute_crop_box(frame_w: int, frame_h: int, face_cx: int) -> tuple[int, int
 # Audio Extraction
 # ---------------------------------------------------------------------------
 
+def _get_ffmpeg_exe() -> str:
+    """Return system ffmpeg or imageio-ffmpeg bundled binary."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
 def extract_audio(video_path: str, output_dir: Optional[str] = None) -> str:
     """
-    Extract the audio track from a video file as a 16kHz mono WAV.
-
-    Why 16kHz mono?
-      - Whisper's native sample rate. Higher rates waste CPU on resampling.
-      - Mono halves file size & transcription time vs stereo.
+    Extract the audio track from a video file as a lightweight 16kHz mono MP3
+    using ffmpeg directly (avoids loading VideoFileClip into Python RAM).
 
     Raises:
         FileNotFoundError: video_path does not exist.
         ValueError:        Video has no audio track.
-        RuntimeError:      ffmpeg / MoviePy failure.
+        RuntimeError:      ffmpeg failure.
     """
-    from moviepy import VideoFileClip
-
-    video_path = Path(video_path)
-    if not video_path.exists():
+    src_path = Path(video_path)
+    if not src_path.exists():
         raise FileNotFoundError(f"Video not found: {video_path}")
 
-    out_dir = Path(output_dir) if output_dir else video_path.parent
+    out_dir = Path(output_dir) if output_dir else src_path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
-    output_path = out_dir / "audio.wav"
+    output_path = out_dir / "audio.mp3"
 
-    logger.info(f"Extracting 16kHz mono WAV: {video_path} → {output_path}")
+    logger.info(f"Extracting 16kHz mono MP3: {src_path} → {output_path}")
 
-    clip = None
-    try:
-        clip = VideoFileClip(str(video_path))
-        if clip.audio is None:
-            raise ValueError(f"Video '{video_path.name}' has no audio track.")
+    cmd = [
+        _get_ffmpeg_exe(),
+        "-y",
+        "-i", str(src_path),
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-b:a", "32k",
+        str(output_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        if "does not contain any stream" in err or "Output file does not contain" in err:
+            raise ValueError(f"Video '{src_path.name}' has no audio track.")
+        raise RuntimeError(f"Audio extraction failed: {err[-400:]}")
 
-        clip.audio.write_audiofile(
-            str(output_path),
-            fps=16_000,
-            nbytes=2,
-            ffmpeg_params=["-ac", "1"],
-            logger=None,
-        )
-        logger.info(f"Audio extracted: {output_path.stat().st_size / 1_000:.0f} KB")
-        return str(output_path)
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        raise ValueError(f"Video '{src_path.name}' produced empty audio.")
 
-    except (ValueError, FileNotFoundError):
-        raise
-    except Exception as exc:
-        raise RuntimeError(f"Audio extraction failed: {exc}") from exc
-    finally:
-        if clip is not None:
-            try:
-                clip.close()
-            except Exception:
-                pass
+    logger.info(f"Audio extracted: {output_path.stat().st_size / 1_000:.0f} KB")
+    return str(output_path)
 
 
 # ---------------------------------------------------------------------------
@@ -566,12 +564,19 @@ def render_clip(
     )
 
     main_clip = None
+    subclip = None
+    cropped = None
+    headline_clip = None
+    caption_clips: list = []
+    final = None
     try:
         # ── 1. Load & trim ───────────────────────────────────────────────────
         main_clip = VideoFileClip(str(source_path))
         subclip = main_clip.subclipped(start, end)
         src_w, src_h = subclip.size
-        logger.info(f"[render_clip] Source: {src_w}×{src_h} @ {main_clip.fps:.0f}fps")
+        src_fps = float(main_clip.fps or 30.0)
+        target_fps = min(src_fps, 30.0)
+        logger.info(f"[render_clip] Source: {src_w}×{src_h} @ {src_fps:.0f}fps (out {target_fps:.0f}fps)")
 
         # ── 2. Face position sampling ─────────────────────────────────────────
         face_cx, face_tracked = src_w // 2, False
@@ -586,21 +591,32 @@ def render_clip(
             f"({'tracked' if face_tracked else 'centre crop'})"
         )
 
-        # ── 3. 9:16 crop ──────────────────────────────────────────────────────
+        # ── 3. 9:16 crop + resolution cap (saves RAM on 1080p/4K sources) ─────
         x1, y1, x2, y2 = compute_crop_box(src_w, src_h, face_cx)
         cropped = subclip.cropped(x1=x1, y1=y1, x2=x2, y2=y2)
         crop_w, crop_h = cropped.size
-        logger.info(f"[render_clip] Cropped: {crop_w}×{crop_h} (x1={x1}, x2={x2})")
 
-        # ── 4. Headline overlay ────────────────────────────────────────────────
-        hl_arr = _draw_headline_overlay(crop_w, crop_h, headline)
+        max_render_h = int(os.getenv("MAX_RENDER_HEIGHT", "960"))
+        if crop_h > max_render_h and max_render_h >= 240:
+            target_h = max_render_h if max_render_h % 2 == 0 else max_render_h - 1
+            target_w = int(round(crop_w * (target_h / float(crop_h))))
+            if target_w % 2 != 0:
+                target_w -= 1
+            target_w = max(2, target_w)
+            cropped = cropped.resized(new_size=(target_w, target_h))
+            crop_w, crop_h = cropped.size
+
+        logger.info(f"[render_clip] Render frame: {crop_w}×{crop_h} (x1={x1}, x2={x2})")
+
+        # ── 4. Tight headline overlay ─────────────────────────────────────────
+        hl_arr, hl_pos = _draw_headline_overlay(crop_w, crop_h, headline)
         headline_clip = (
             ImageClip(hl_arr)
+            .with_position(hl_pos)
             .with_duration(cropped.duration)
         )
 
-        # ── 5. Karaoke caption clips ───────────────────────────────────────────
-        caption_clips: list = []
+        # ── 5. Tight karaoke caption clips ────────────────────────────────────
         if transcript_segments:
             for seg in transcript_segments:
                 seg_start = seg.get("start", 0.0) - start
@@ -616,9 +632,10 @@ def render_clip(
                 if dur < 0.1:
                     continue
 
-                cap_arr = _draw_caption_overlay(crop_w, crop_h, text)
+                cap_arr, cap_pos = _draw_caption_overlay(crop_w, crop_h, text)
                 cap_clip = (
                     ImageClip(cap_arr)
+                    .with_position(cap_pos)
                     .with_start(seg_start)
                     .with_duration(dur)
                 )
@@ -626,19 +643,19 @@ def render_clip(
 
         logger.info(f"[render_clip] {len(caption_clips)} karaoke caption segments")
 
-        # ── 6. Composite & encode ─────────────────────────────────────────────
+        # ── 6. Composite & encode (single-threaded x264 to stay under 512MB) ─
         layers = [cropped, headline_clip] + caption_clips
         final = CompositeVideoClip(layers, size=(crop_w, crop_h))
 
         final.write_videofile(
             str(output_path),
-            fps=main_clip.fps,
-            preset="ultrafast",          # speed over compression ratio
+            fps=target_fps,
+            preset="ultrafast",
             codec="libx264",
             audio_codec="aac",
-            ffmpeg_params=["-pix_fmt", "yuv420p"], # Windows/mobile compatibility
-            logger=None,                 # suppress ffmpeg progress
-            threads=2,                   # conservative on CPU-only laptop
+            ffmpeg_params=["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
+            logger=None,
+            threads=1,
         )
 
         file_size_mb = output_path.stat().st_size / 1_000_000
@@ -662,13 +679,15 @@ def render_clip(
     except Exception as exc:
         raise RuntimeError(f"Render failed: {exc}") from exc
     finally:
-        # Meticulous cleanup — critical on CPU-only laptops to free RAM + handles
-        if main_clip is not None:
-            try:
-                main_clip.close()
-                logger.debug("[render_clip] VideoFileClip closed ✓")
-            except Exception as close_exc:
-                logger.debug(f"[render_clip] clip.close() non-critical error: {close_exc}")
+        # Release every MoviePy clip & numpy buffer promptly for low-RAM containers
+        for obj in [final, headline_clip, *caption_clips, cropped, subclip, main_clip]:
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        caption_clips.clear()
+        gc.collect()
 
 
 # ---------------------------------------------------------------------------

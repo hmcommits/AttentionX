@@ -6,8 +6,8 @@ POST /api/v1/analyze/{video_id}
 Pipeline:
   1. Validate job directory exists
   2. Return cached analysis.json if present (idempotent)
-  3. Extract 16kHz mono WAV audio (via video_service.extract_audio)
-  4. Transcribe with faster-whisper (via ai_service.TranscriptionService)
+  3. Extract 16kHz mono MP3 audio (via video_service.extract_audio)
+  4. Transcribe via Gemini Audio API (via ai_service.TranscriptionService)
   5. Send transcript to Gemini 2.5 Flash (via ai_service.analyze_narrative_peaks)
   6. Persist results to output/{video_id}/analysis.json
   7. Return AnalysisResponse
@@ -111,7 +111,7 @@ def _save_analysis(job_dir: Path, data: dict) -> None:
     "/analyze/{video_id}",
     response_model=AnalysisResponse,
     status_code=status.HTTP_200_OK,
-    summary="Run Whisper transcription + Gemini narrative arc analysis on an uploaded video",
+    summary="Run Gemini audio transcription + narrative arc analysis on an uploaded video",
 )
 async def analyze_video(
     video_id: str,
@@ -128,8 +128,8 @@ async def analyze_video(
     Steps:
       1. Validate video_id job directory
       2. Return cached result instantly if analysis.json exists
-      3. Extract 16kHz mono WAV (optimised for Whisper)
-      4. Transcribe with faster-whisper (WhisperModel singleton)
+      3. Extract 16kHz mono MP3 (lightweight ffmpeg stream)
+      4. Transcribe via Gemini Audio API (zero local model RAM)
       5. Identify viral clips via Gemini 2.5 Flash (Hook → Arc → Payoff)
       6. Save analysis.json to output/{video_id}/
       7. Return AnalysisResponse with golden_nuggets
@@ -166,7 +166,7 @@ async def analyze_video(
 
     logger.info(f"[{video_id}] Starting analysis pipeline for {source_path.name}")
 
-    # ── 4. Extract 16kHz mono WAV ────────────────────────────────────────────
+    # ── 4. Extract 16kHz mono MP3 ────────────────────────────────────────────
     try:
         logger.info(f"[{video_id}] Step 1/3: Extracting audio...")
         audio_path: str = await asyncio.to_thread(
@@ -177,12 +177,23 @@ async def analyze_video(
         logger.warning(f"[{video_id}] Audio extraction failed ({exc}), using source video directly")
         audio_path = str(source_path)
 
-    # ── 5. Transcribe ────────────────────────────────────────────────────────
+    # ── 5. Transcribe via Gemini Audio API ───────────────────────────────────
     try:
-        logger.info(f"[{video_id}] Step 2/3: Transcribing with Whisper...")
+        logger.info(f"[{video_id}] Step 2/3: Transcribing via Gemini Audio API...")
         transcription_svc = get_transcription_service()
         segments: list[TranscriptSegment] = await asyncio.to_thread(
             transcription_svc.transcribe, audio_path
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except RuntimeError as exc:
+        logger.error(f"[{video_id}] Gemini transcription failed: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
         )
     except Exception as exc:
         logger.error(f"[{video_id}] Transcription failed: {exc}")

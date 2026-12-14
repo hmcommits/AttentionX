@@ -13,10 +13,11 @@ GET  /api/v1/clips/{video_id}/{filename}
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -27,8 +28,26 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 OUTPUT_DIR = Path("output")
-API_BASE   = "http://localhost:8000"
 SOURCE_EXTENSIONS = [".mp4", ".mov"]
+
+
+def _resolve_api_base(request: Request) -> str:
+    """Resolve public backend base URL from env vars or proxy-aware request headers."""
+    configured = (
+        os.getenv("PUBLIC_API_URL")
+        or os.getenv("RENDER_EXTERNAL_URL")
+        or os.getenv("API_BASE_URL")
+    )
+    if configured:
+        return configured.rstrip("/")
+
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip()
+    host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or request.url.netloc
+    ).split(",")[0].strip()
+    return f"{proto}://{host}".rstrip("/")
 
 
 
@@ -111,8 +130,10 @@ async def serve_clip(video_id: str, filename: str) -> FileResponse:
     summary="Render a 9:16 vertical clip for a specific Golden Nugget",
 )
 async def export_clip(
+    request:      Request,
     video_id:     str,
     nugget_index: int,
+    face_track:   bool = Query(default=True, description="Enable OpenCV face-tracking crop"),
 ) -> ExportResponse:
     """
     Renders a 9:16 vertical clip for nugget at position `nugget_index` in
@@ -151,9 +172,10 @@ async def export_clip(
         )
 
     nugget = nuggets[nugget_index]
-    clip_filename = f"clip_{nugget_index:02d}.mp4"
+    suffix = "" if face_track else "_center"
+    clip_filename = f"clip_{nugget_index:02d}{suffix}.mp4"
     clip_path     = job_dir / clip_filename
-    clip_url      = f"{API_BASE}/api/v1/clips/{video_id}/{clip_filename}"
+    clip_url      = f"{_resolve_api_base(request)}/api/v1/clips/{video_id}/{clip_filename}"
 
     # ── 3. Cache hit — return immediately ────────────────────────────────────
     if clip_path.exists():
@@ -201,7 +223,7 @@ async def export_clip(
             str(nugget["headline"]),        # headline
             nugget_index,                   # nugget_index
             transcript_segments,            # transcript_segments
-            True,                           # face_track
+            face_track,                     # face_track
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
