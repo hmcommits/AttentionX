@@ -224,6 +224,7 @@ async def export_clip(
             nugget_index,                   # nugget_index
             transcript_segments,            # transcript_segments
             face_track,                     # face_track
+            clip_filename,                  # output_filename
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))

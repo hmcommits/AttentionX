@@ -642,7 +642,7 @@ if st.session_state.analysis_done and st.session_state.golden_nuggets:
                                 resp = requests.post(
                                     f"{API_BASE}/api/v1/export/{st.session_state.video_id}/{i}",
                                     params={"face_track": face_track},
-                                    timeout=(10, None),
+                                    timeout=(15, 300),
                                 )
                                 if resp.status_code == 200:
                                     data = resp.json()
